@@ -22,7 +22,7 @@
  *     the page was off screen, and it resets to un-entered.
  *   - the host draws no brackets on a canvas page, so this draws them.
  *   - drawPage cannot read or write params, and there is no tick. So a city's
- *     stations load in the BACKGROUND (wget to a file) and drawPage polls for
+ *     stations load in the BACKGROUND (curl to a file) and drawPage polls for
  *     them: the UI no longer freezes while they load. [Random] is the
  *     exception -- it has to set the stream once the fetch lands, and only a
  *     hook can set a param -- so it fetches in the click, as the old
@@ -1024,6 +1024,16 @@ const CC_CLICK = 3;
 
 const RG_API = 'https://radio.garden/api';
 const UA = 'Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36';
+
+/* Schwung's bundled curl, with certificates checked against the system's CA
+ * bundle. Not the device's BusyBox wget, which does not verify TLS at all. */
+const CURL = '/data/UserData/schwung/bin/curl';
+const CA_FILE = '/etc/ssl/certs/ca-certificates.crt';
+const MAX_ANSWER_BYTES = 4 * 1024 * 1024;
+
+/* Place and channel ids from the API's JSON become part of a URL; anything
+ * other than this is not an id. */
+const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const SPINNER = ['-', '/', '|', '\\'];
 
 /* Never /tmp on the device: the root filesystem is usually full. */
@@ -1129,32 +1139,59 @@ function channelsUrl(placeId) {
   return RG_API + '/ara/content/page/' + placeId + '/channels';
 }
 
-/* Blocking GET (wget with a browser UA, which Cloudflare lets through). */
+/* curl's argv: no shell, HTTPS only (redirects too), bounded in size and time. */
+function curlArgs(url, out) {
+  return [CURL, '-fsS', '--proto', '=https', '--proto-redir', '=https',
+          '--cacert', CA_FILE, '--max-time', '10',
+          '--max-filesize', String(MAX_ANSWER_BYTES),
+          '-A', UA, '-o', out, url];
+}
+
+/* Blocking GET (curl with a browser UA, which Cloudflare lets through). */
 function httpGetJson(url) {
-  let f;
+  ensureCacheDir();
+  const out = CACHE_DIR + '/get.json';
+  try { os.remove(out); } catch (e) {}
   try {
-    f = std.popen('wget -U "' + UA + '" -q -T 10 -O - "' + url + '"', 'r');
-    if (!f) return null;
-    const raw = f.readAsString();
-    f.close();
+    if (os.exec(curlArgs(url, out), { block: true, usePath: false }) !== 0) return null;
+    const raw = readText(out);
     return raw ? JSON.parse(raw) : null;
   } catch (e) {
-    if (f) try { f.close(); } catch (_) {}
     return null;
   }
 }
 
-/* Background GET into `path`. Done when `path` exists; failed when
- * `path + '.err'` does. Returns the child's pid (reaped by pollFetch). */
+/* Background GET into `path + '.part'`; fetchDone() moves it to `path` when
+ * curl succeeds. Returns curl's pid, or -1. */
 function httpGetToFile(url, path) {
   try { os.remove(path); } catch (e) {}
-  try { os.remove(path + '.err'); } catch (e) {}
   try { os.remove(path + '.part'); } catch (e) {}
-  const cmd = 'wget -U "' + UA + '" -q -T 10 -O "' + path + '.part" "' + url + '"' +
-              ' && mv "' + path + '.part" "' + path + '"' +
-              ' || echo fail > "' + path + '.err"';
-  try { return os.exec(['/bin/sh', '-c', cmd], { block: false }); }
-  catch (e) { writeText(path + '.err', 'fail'); return -1; }
+  try { return os.exec(curlArgs(url, path + '.part'), { block: false, usePath: false }); }
+  catch (e) { return -1; }
+}
+
+/* 'running', 'done' (the answer is at f.path) or 'failed'. Reaps curl. */
+function fetchDone(f) {
+  if (!(f.pid > 0)) return 'failed';
+  let r;
+  try { r = os.waitpid(f.pid, os.WNOHANG); } catch (e) { return 'failed'; }
+  const ret = Array.isArray(r) ? r[0] : -1;
+  if (ret === 0) return 'running';
+  f.pid = -1;
+  if (ret < 0) return 'failed';
+  const status = r[1];
+  if ((status & 0x7f) !== 0 || ((status >> 8) & 0xff) !== 0) return 'failed';
+  try { if (os.rename(f.path + '.part', f.path) < 0) return 'failed'; }
+  catch (e) { return 'failed'; }
+  return 'done';
+}
+
+/* Stop a fetch that is still running, and reap it. */
+function cancelFetch(f) {
+  if (!f || !(f.pid > 0)) return;
+  try { os.kill(f.pid, os.SIGTERM); } catch (e) {}
+  try { os.waitpid(f.pid, 0); } catch (e) {}
+  f.pid = -1;
 }
 
 /* Radio Garden's search answer -> a place id (see the API notes in git
@@ -1167,12 +1204,13 @@ function placeIdFrom(data) {
     if (src.type === 'place') {
       const parts = ((src.page && src.page.url) || '').split('/');
       const id = parts[parts.length - 1];
-      if (id && id.length > 2) return id;
+      if (id && id.length > 2 && ID_RE.test(id)) return id;
     }
   }
   for (const hit of hits) {
     const src = hit._source || hit;
-    if (src.type === 'channel' && src.page && src.page.place && src.page.place.id)
+    if (src.type === 'channel' && src.page && src.page.place &&
+        ID_RE.test(String(src.page.place.id || '')))
       return src.page.place.id;
   }
   return null;
@@ -1187,7 +1225,7 @@ function stationsFrom(data) {
       const page = item.page || {};
       const parts = (page.url || '').split('/');
       const id = parts.length >= 3 ? parts[parts.length - 1] : null;
-      if (!id) continue;
+      if (!id || !ID_RE.test(id)) continue;
       out.push({
         title: page.title || '(Unknown Station)',
         streamUrl: RG_API + '/ara/content/listen/' + id + '/channel.mp3',
@@ -1332,16 +1370,12 @@ function activate(ctx, state) {
 
 /* ── the background fetch, advanced from the draw ─────────────────── */
 
-function reap(pid) {
-  if (pid > 0) { try { os.waitpid(pid, os.WNOHANG); } catch (e) {} }
-}
-
 function pollFetch(state, nowMs) {
   const f = state.fetch;
   if (!f) return;
-  const fail = (msg) => { reap(f.pid); state.fetch = null; state.note = { level: f.level, row: f.row, text: msg }; };
-  if (exists(f.path)) {
-    reap(f.pid);
+  const fail = (msg) => { cancelFetch(f); state.fetch = null; state.note = { level: f.level, row: f.row, text: msg }; };
+  const done = fetchDone(f);
+  if (done === 'done') {
     let data = null;
     try { data = JSON.parse(readText(f.path) || ''); } catch (e) { data = null; }
     if (f.phase === 'search') {
@@ -1360,7 +1394,7 @@ function pollFetch(state, nowMs) {
     saveNav(state);
     return;
   }
-  if (exists(f.path + '.err')) { fail('offline'); return; }
+  if (done === 'failed') { fail('offline'); return; }
   if (nowMs - f.startedMs > FETCH_TIMEOUT_MS) fail('timed out');
 }
 
@@ -1452,7 +1486,7 @@ globalThis.canvas_overlay = {
   /* true = "I went up a level, keep me here"; anything else = leave the door. */
   handleBack(ctx) {
     const state = stateOf(ctx.state);
-    if (state.fetch) { reap(state.fetch.pid); state.fetch = null; return true; }
+    if (state.fetch) { cancelFetch(state.fetch); state.fetch = null; return true; }
     if (state.stack.length > 1) {
       state.stack.pop();
       state.note = null;
