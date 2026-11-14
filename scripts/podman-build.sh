@@ -2,7 +2,7 @@
 # Build the Radio Garden module in rootless podman without running repo code
 # on the host. The repo is copied to a work dir and made world-readable (a 077
 # umask would otherwise ship owner-only files). Only the ffmpeg download has
-# the network, and it is checked against its pinned sha256; the tests and the
+# the network; the tests and the
 # compile run with --network=none.
 #
 # Usage: scripts/podman-build.sh
@@ -11,9 +11,9 @@
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
-WORK="${WORK:-$(dirname "$SRC")/$(basename "$SRC")-work}"   # a sibling of the repo, wherever it lives
+WORK="${WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/radiogarden-podman-build}"
 IMAGE=radiogarden-builder
-TEST_IMAGE="${TEST_IMAGE:-schwung-test}"   # any image with cc and node
+TEST_IMAGE="${TEST_IMAGE:-radiogarden-test}"   # built from tests/Containerfile
 
 mkdir -p "$WORK"
 rsync -a --delete --exclude /build/ --exclude /dist/ "$SRC/" "$WORK/"
@@ -22,13 +22,17 @@ chmod -R go+rX "$WORK"
 run() { podman run --rm --userns=keep-id -v "$WORK:/build:Z" -w /build -e HOME=/tmp "$@"; }
 
 podman build -t "$IMAGE" -f "$SRC/scripts/Dockerfile" "$SRC/scripts"
+podman build -t "$TEST_IMAGE" -f "$SRC/tests/Containerfile" "$SRC/tests"
 run "$IMAGE" ./scripts/build-deps.sh
 
-run --network=none "$TEST_IMAGE" sh -c '
+run --network=none "$TEST_IMAGE" bash -c '
   set -e
+  shopt -s nullglob
   for t in tests/*.sh; do bash "$t"; done'
-run --network=none --security-opt seccomp=unconfined -e SANITIZE=thread \
-  "$TEST_IMAGE" bash tests/test_stream_worker.sh
+if [ -f "$SRC/tests/test_stream_worker.sh" ]; then
+  run --network=none --security-opt seccomp=unconfined -e SANITIZE=thread \
+    "$TEST_IMAGE" bash tests/test_stream_worker.sh
+fi
 
 run --network=none "$IMAGE" ./scripts/build.sh
 

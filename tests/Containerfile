@@ -1,0 +1,6 @@
+# Test runner for tests/*.sh: a C compiler with ASan/TSan, and node.
+FROM docker.io/library/debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc libc6-dev bash \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=docker.io/library/node:22-trixie-slim /usr/local/bin/node /usr/local/bin/node
