@@ -108,7 +108,7 @@ typedef struct {
      * current sequence does not name, then publishes seq+1. The worker copies
      * slot seq&1 and re-reads seq; a change means it raced a second write and
      * it copies again. An empty URL means stop. */
-    char req_url[2][STREAM_URL_MAX];
+    _Atomic char req_url[2][STREAM_URL_MAX];
     _Atomic uint32_t req_seq;
     _Atomic uint32_t applied_seq;  /* the last request the worker has acted on */
     int wake_fd;                   /* eventfd: control and destroy wake the worker */
@@ -382,8 +382,16 @@ static bool take_request(radio_instance_t *inst, uint32_t *seen) {
     uint32_t seq = atomic_load_explicit(&inst->req_seq, memory_order_acquire);
     if (seq == *seen) return false;
     for (;;) {
-        /* Whole-slot copy: a racing write can tear it, never overrun it. */
-        memcpy(inst->worker_url, inst->req_url[seq & 1], STREAM_URL_MAX);
+        /* A racing write can tear this copy, never overrun it. The acquire
+         * loads keep the req_seq check below from being done before the copy,
+         * so a torn copy is always seen and copied again. */
+        const _Atomic char *src = inst->req_url[seq & 1];
+        size_t i = 0;
+        char c;
+        do {
+            c = atomic_load_explicit(&src[i], memory_order_acquire);
+            inst->worker_url[i] = c;
+        } while (c != '\0' && ++i < STREAM_URL_MAX);
         inst->worker_url[STREAM_URL_MAX - 1] = '\0';
         uint32_t again = atomic_load_explicit(&inst->req_seq, memory_order_acquire);
         if (again == seq) break;
@@ -477,7 +485,13 @@ static void *worker_main(void *arg) {
 
 static void request_stream(radio_instance_t *inst, const char *url) {
     uint32_t seq = atomic_load_explicit(&inst->req_seq, memory_order_relaxed);
-    snprintf(inst->req_url[(seq + 1) & 1], STREAM_URL_MAX, "%s", url);
+    _Atomic char *dst = inst->req_url[(seq + 1) & 1];
+    size_t i;
+    /* Release stores: the worker must not see these bytes before the previous
+     * req_seq, or it could miss that this slot was rewritten under it. */
+    for (i = 0; url[i] != '\0' && i < STREAM_URL_MAX - 1; i++)
+        atomic_store_explicit(&dst[i], url[i], memory_order_release);
+    atomic_store_explicit(&dst[i], '\0', memory_order_release);
     atomic_store_explicit(&inst->req_seq, seq + 1, memory_order_release);
     wake_worker(inst);
 }
