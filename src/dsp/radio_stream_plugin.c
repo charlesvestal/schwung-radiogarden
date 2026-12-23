@@ -2,20 +2,43 @@
  * Radio Garden streaming DSP plugin for Move Anything.
  * Simplified from webstream's yt_stream_plugin.c — handles live radio
  * streams via ffmpeg pipe. No daemon, no search, no seeking.
+ *
+ * Threads. set_param, get_param and render_block run on the host's SPI
+ * callback (SCHED_FIFO, core 3), so nothing there forks, waits, reads a pipe,
+ * logs to a file or takes a lock. Each instance owns one WORKER thread,
+ * SCHED_OTHER and kept off core 3, which does all of that:
+ *
+ *   control (callback)          worker                      ffmpeg
+ *   set_param stream_url  --->  kill old, posix_spawn  ---> argv, no shell,
+ *     (url mailbox + eventfd)   read pipe, push ring        fds 3+ closed,
+ *   render_block          <---  (single-producer ring)      inherits OTHER +
+ *     pops the ring                                         the worker's CPUs
+ *
+ * Audio still leaves through render_block, so the slot's output (and anything
+ * sampling it) is unchanged. The worker is joined in destroy, so no thread
+ * outlives dlclose, and ffmpeg is killed and reaped before that.
  */
+#define _GNU_SOURCE
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
+#include <poll.h>
 #include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <signal.h>
-#include <sys/time.h>
+#include <sys/eventfd.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "plugin_api_v1.h"
@@ -26,67 +49,104 @@
 #define RING_SAMPLES       (MOVE_SAMPLE_RATE * 2 * RING_SECONDS)
 #define STREAM_URL_MAX     4096
 #define DEBOUNCE_MS        220ULL
+#ifndef LOG_PATH
 #define LOG_PATH           "/data/UserData/schwung/cache/radiogarden-runtime.log"
+#endif
+#define LOG_MAX_BYTES      (256 * 1024)
+#define KILL_GRACE_MS      300
+/* The CPU the host's SPI callback runs on; the worker and ffmpeg stay off it. */
+#define AUDIO_CPU          3
 
-/* ffmpeg search paths (tried in order) */
-#define FFMPEG_SYSTEM      "ffmpeg"
+#define USER_AGENT "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36"
+
+/* What ffmpeg may open and parse. A station URL redirects anywhere, so
+ * without these the stream server picks the protocol (file:, concat:, ...)
+ * and the demuxer; with them it gets the formats radio is served in. */
+#define FF_PROTOCOLS "http,https,tcp,tls,crypto"
+#define FF_FORMATS   "mp3,aac,ogg,hls,mpegts,mov,flac,matroska"
+#define FF_CODECS    "mp3,mp3float,mp2,mp2float,aac,aac_fixed,aac_latm,vorbis,opus,flac"
 
 static const host_api_v1_t *g_host = NULL;
 
-/* ── forward declarations ─────────────────────────────────────────── */
-
-static void* stream_reap_thread_main(void *arg);
-
 /* ── types ────────────────────────────────────────────────────────── */
 
-typedef struct {
-    FILE *pipe;
-    pid_t pid;
-} reap_job_t;
+/* Why the stream stopped, for get_error. Constant strings, so the callback
+ * never reads a buffer the worker is writing. */
+enum { ERR_NONE = 0, ERR_LAUNCH, ERR_ENDED, ERR_READ, ERR_COUNT };
+
+static const char *const k_err_text[ERR_COUNT] = {
+    [ERR_NONE]   = "",
+    [ERR_LAUNCH] = "failed to launch ffmpeg",
+    [ERR_ENDED]  = "stream ended",
+    [ERR_READ]   = "stream read error",
+};
+
+enum {
+    ST_IDLE = 0,    /* no stream requested */
+    ST_LOADING,     /* ffmpeg started, nothing decoded yet */
+    ST_STREAMING,   /* data has arrived */
+    ST_ENDED,       /* ended or failed; see err */
+};
 
 typedef struct {
     char module_dir[512];
+
+    /* ── control side (callback) ── */
     char stream_url[STREAM_URL_MAX];
     char station_name[256];
-    char error_msg[256];
-
-    FILE *pipe;
-    int pipe_fd;
-    pid_t stream_pid;
-    bool stream_eof;
-    volatile bool destroying;
-
-    int16_t ring[RING_SAMPLES];
-    size_t write_pos;
-    uint64_t write_abs;
-    uint64_t play_abs;
-    uint64_t dropped_samples;
-    uint64_t dropped_log_next;
-    uint8_t pending_bytes[4];
-    uint8_t pending_len;
-    size_t prime_needed_samples;
-    bool paused;
-
     float gain;
+    bool paused;
     int play_pause_step;
     int stop_step;
     uint64_t last_play_pause_ms;
     uint64_t last_stop_ms;
+    size_t prime_needed_samples;   /* hold output until this much is buffered */
+    uint64_t primed_gen;
+
+    /* ── control -> worker mailbox ──
+     * Two URL slots and a sequence number: control writes the slot the
+     * current sequence does not name, then publishes seq+1. The worker copies
+     * slot seq&1 and re-reads seq; a change means it raced a second write and
+     * it copies again. An empty URL means stop. */
+    char req_url[2][STREAM_URL_MAX];
+    _Atomic uint32_t req_seq;
+    _Atomic uint32_t applied_seq;  /* the last request the worker has acted on */
+    int wake_fd;                   /* eventfd: control and destroy wake the worker */
+    _Atomic bool quit;
+
+    /* ── worker -> control ── */
+    _Atomic int status;
+    _Atomic int err;
+    _Atomic uint64_t stream_gen;   /* bumped per stream; the reader re-primes on change */
+
+    /* ── the ring: worker writes, render reads ── */
+    int16_t ring[RING_SAMPLES];
+    _Atomic uint64_t write_abs;    /* published by the worker after the samples */
+    _Atomic uint64_t play_abs;     /* published by the reader after reading */
+    _Atomic uint64_t flush_abs;    /* a new stream starts here; older samples are stale */
+
+    /* ── worker-only ── */
+    pthread_t worker;
+    bool worker_started;
+    pid_t pid;
+    int pipe_fd;
+    uint8_t pending_bytes[4];
+    uint8_t pending_len;
+    char worker_url[STREAM_URL_MAX];
 } radio_instance_t;
 
-/* ── logging ──────────────────────────────────────────────────────── */
-
-static void append_log(const char *msg) {
-    FILE *fp;
-    if (!msg || msg[0] == '\0') return;
-    fp = fopen(LOG_PATH, "a");
-    if (!fp) return;
-    fprintf(fp, "%s\n", msg);
-    fclose(fp);
-}
+/* ── logging (worker thread, create and destroy only) ─────────────── */
 
 static void rg_log(const char *msg) {
-    append_log(msg);
+    FILE *fp;
+    struct stat st;
+    if (!msg || msg[0] == '\0') return;
+    /* Bounded: start the file over rather than let it grow forever. */
+    fp = fopen(LOG_PATH, (stat(LOG_PATH, &st) == 0 && st.st_size > LOG_MAX_BYTES) ? "w" : "a");
+    if (fp) {
+        fprintf(fp, "%s\n", msg);
+        fclose(fp);
+    }
     if (g_host && g_host->log) {
         char buf[384];
         snprintf(buf, sizeof(buf), "[rg] %s", msg);
@@ -97,20 +157,14 @@ static void rg_log(const char *msg) {
 /* ── utility ──────────────────────────────────────────────────────── */
 
 static uint64_t now_ms(void) {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)tv.tv_usec / 1000ULL;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
-static void set_error(radio_instance_t *inst, const char *msg) {
-    if (!inst) return;
-    snprintf(inst->error_msg, sizeof(inst->error_msg), "%s", msg ? msg : "unknown error");
-    rg_log(inst->error_msg);
-}
-
-static void clear_error(radio_instance_t *inst) {
-    if (!inst) return;
-    inst->error_msg[0] = '\0';
+static void wake_worker(radio_instance_t *inst) {
+    uint64_t one = 1;
+    if (inst->wake_fd >= 0) (void)!write(inst->wake_fd, &one, sizeof(one));
 }
 
 /* ── URL validation ───────────────────────────────────────────────── */
@@ -139,335 +193,304 @@ static bool sanitize_url(const char *in, char *out, size_t out_len) {
 
 /* ── ring buffer ──────────────────────────────────────────────────── */
 
-static uint64_t ring_oldest_abs(const radio_instance_t *inst) {
-    if (!inst) return 0;
-    if (inst->write_abs > (uint64_t)RING_SAMPLES)
-        return inst->write_abs - (uint64_t)RING_SAMPLES;
-    return 0;
+/* Reader side: where playback is, after skipping anything a newer stream
+ * made stale. */
+static uint64_t reader_pos(radio_instance_t *inst) {
+    uint64_t play = atomic_load_explicit(&inst->play_abs, memory_order_relaxed);
+    uint64_t flush = atomic_load_explicit(&inst->flush_abs, memory_order_acquire);
+    if (play < flush) {
+        play = flush;
+        atomic_store_explicit(&inst->play_abs, play, memory_order_release);
+    }
+    return play;
 }
 
-static size_t ring_available(const radio_instance_t *inst) {
-    uint64_t avail;
-    if (!inst) return 0;
-    if (inst->write_abs <= inst->play_abs) return 0;
-    avail = inst->write_abs - inst->play_abs;
-    if (avail > (uint64_t)RING_SAMPLES) avail = (uint64_t)RING_SAMPLES;
-    return (size_t)avail;
-}
-
-static void ring_push(radio_instance_t *inst, const int16_t *samples, size_t n) {
-    size_t i;
-    uint64_t oldest;
-    for (i = 0; i < n; i++) {
-        inst->ring[inst->write_pos] = samples[i];
-        inst->write_pos = (inst->write_pos + 1) % RING_SAMPLES;
-        inst->write_abs++;
-    }
-    oldest = ring_oldest_abs(inst);
-    if (inst->play_abs < oldest) {
-        inst->dropped_samples += (oldest - inst->play_abs);
-        inst->play_abs = oldest;
-    }
+static size_t ring_available(radio_instance_t *inst) {
+    uint64_t play = reader_pos(inst);
+    uint64_t write = atomic_load_explicit(&inst->write_abs, memory_order_acquire);
+    return write > play ? (size_t)(write - play) : 0;
 }
 
 static size_t ring_pop(radio_instance_t *inst, int16_t *out, size_t n) {
-    size_t got, i;
-    uint64_t abs_pos;
-    if (!inst || !out || n == 0) return 0;
-    got = ring_available(inst);
+    uint64_t play = reader_pos(inst);
+    uint64_t write = atomic_load_explicit(&inst->write_abs, memory_order_acquire);
+    size_t got = write > play ? (size_t)(write - play) : 0, i;
     if (got > n) got = n;
-    abs_pos = inst->play_abs;
-    for (i = 0; i < got; i++) {
-        out[i] = inst->ring[(size_t)(abs_pos % (uint64_t)RING_SAMPLES)];
-        abs_pos++;
-    }
-    inst->play_abs = abs_pos;
+    for (i = 0; i < got; i++)
+        out[i] = inst->ring[(size_t)((play + i) % (uint64_t)RING_SAMPLES)];
+    atomic_store_explicit(&inst->play_abs, play + got, memory_order_release);
     return got;
 }
 
-static void clear_ring(radio_instance_t *inst) {
-    if (!inst) return;
-    inst->write_pos = 0;
-    inst->write_abs = 0;
-    inst->play_abs = 0;
-    inst->dropped_samples = 0;
-    inst->dropped_log_next = (uint64_t)MOVE_SAMPLE_RATE * 2ULL;
+/* Writer side: free space, counting a pending flush as already consumed. */
+static size_t ring_free(radio_instance_t *inst) {
+    uint64_t play = atomic_load_explicit(&inst->play_abs, memory_order_acquire);
+    uint64_t flush = atomic_load_explicit(&inst->flush_abs, memory_order_relaxed);
+    uint64_t write = atomic_load_explicit(&inst->write_abs, memory_order_relaxed);
+    if (play < flush) play = flush;
+    return (size_t)RING_SAMPLES - (size_t)(write - play);
+}
+
+static void ring_push(radio_instance_t *inst, const int16_t *samples, size_t n) {
+    uint64_t write = atomic_load_explicit(&inst->write_abs, memory_order_relaxed);
+    size_t i;
+    for (i = 0; i < n; i++)
+        inst->ring[(size_t)((write + i) % (uint64_t)RING_SAMPLES)] = samples[i];
+    atomic_store_explicit(&inst->write_abs, write + n, memory_order_release);
+}
+
+/* Everything already in the ring belongs to the previous stream. */
+static void ring_flush(radio_instance_t *inst) {
+    uint64_t write = atomic_load_explicit(&inst->write_abs, memory_order_relaxed);
+    atomic_store_explicit(&inst->flush_abs, write, memory_order_release);
     inst->pending_len = 0;
-    memset(inst->pending_bytes, 0, sizeof(inst->pending_bytes));
-    inst->prime_needed_samples = 0;
 }
 
-/* ── stream process management ────────────────────────────────────── */
+/* ── ffmpeg (worker thread) ───────────────────────────────────────── */
 
-static void terminate_stream_process(pid_t pid) {
-    int status;
-    pid_t rc;
+static void find_ffmpeg(const radio_instance_t *inst, char *out, size_t out_len) {
+    /* bundled, else the system's. No PATH search: posix_spawn, not spawnp. */
+    snprintf(out, out_len, "%s/bin/ffmpeg", inst->module_dir);
+    if (access(out, X_OK) == 0) return;
+    snprintf(out, out_len, "/usr/bin/ffmpeg");
+}
+
+static void stop_ffmpeg(radio_instance_t *inst) {
+    pid_t pid = inst->pid;
+    int status, waited;
+    if (inst->pipe_fd >= 0) {
+        close(inst->pipe_fd);
+        inst->pipe_fd = -1;
+    }
+    inst->pending_len = 0;
     if (pid <= 0) return;
-    rc = waitpid(pid, &status, WNOHANG);
-    if (rc == pid) return;
+    inst->pid = -1;
     (void)kill(-pid, SIGTERM);
-    usleep(120000);
-    rc = waitpid(pid, &status, WNOHANG);
-    if (rc == 0) {
-        (void)kill(-pid, SIGKILL);
-        (void)waitpid(pid, &status, 0);
+    for (waited = 0; waited < KILL_GRACE_MS; waited += 10) {
+        if (waitpid(pid, &status, WNOHANG) == pid) return;
+        usleep(10000);
     }
+    (void)kill(-pid, SIGKILL);
+    (void)waitpid(pid, &status, 0);
 }
 
-static void schedule_stream_reap(FILE *pipe, pid_t pid) {
-    pthread_t th;
-    reap_job_t *job;
+static int start_ffmpeg(radio_instance_t *inst, const char *url) {
+    char ffmpeg[1024];
+    char af[128];
+    char ar[16];
+    int pipefd[2];
+    pid_t pid;
+    int rc;
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t attr;
+    sigset_t none, all;
+    struct sched_param sp = { .sched_priority = 0 };
 
-    if (!pipe && pid <= 0) return;
+    find_ffmpeg(inst, ffmpeg, sizeof(ffmpeg));
+    snprintf(af, sizeof(af), "aresample=%d:async=1:min_hard_comp=0.100:first_pts=0",
+             MOVE_SAMPLE_RATE);
+    snprintf(ar, sizeof(ar), "%d", MOVE_SAMPLE_RATE);
 
-    job = malloc(sizeof(*job));
-    if (!job) {
-        if (pipe) fclose(pipe);
-        if (pid > 0) terminate_stream_process(pid);
-        return;
+    char *const argv[] = {
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-protocol_whitelist", FF_PROTOCOLS,
+        "-format_whitelist", FF_FORMATS,
+        "-codec_whitelist", FF_CODECS,
+        "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+        "-rw_timeout", "15000000",
+        "-user_agent", USER_AGENT,
+        "-i", (char *)url,
+        "-vn", "-sn", "-dn",
+        "-af", af,
+        "-f", "s16le", "-ac", "2", "-ar", ar, "pipe:1",
+        NULL,
+    };
+    static char *const envp[] = { "PATH=/usr/bin:/bin", NULL };
+
+    if (pipe2(pipefd, O_CLOEXEC) != 0) return -1;
+
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    /* Not MoveOriginal's SPI device, sockets or anything else it holds. */
+    posix_spawn_file_actions_addclosefrom_np(&fa, 3);
+
+    sigemptyset(&none);
+    sigfillset(&all);
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK |
+                                    POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSCHEDULER);
+    posix_spawnattr_setpgroup(&attr, 0);          /* own group, for kill(-pid) */
+    posix_spawnattr_setsigmask(&attr, &none);
+    posix_spawnattr_setsigdefault(&attr, &all);
+    posix_spawnattr_setschedpolicy(&attr, SCHED_OTHER);
+    posix_spawnattr_setschedparam(&attr, &sp);
+
+    rc = posix_spawn(&pid, ffmpeg, &fa, &attr, argv, envp);
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&attr);
+    close(pipefd[1]);
+    if (rc != 0) {
+        close(pipefd[0]);
+        return -1;
     }
-    job->pipe = pipe;
-    job->pid = pid;
 
-    if (pthread_create(&th, NULL, stream_reap_thread_main, job) != 0) {
-        if (pipe) fclose(pipe);
-        if (pid > 0) terminate_stream_process(pid);
-        free(job);
-        return;
-    }
-    pthread_detach(th);
+    inst->pid = pid;
+    inst->pipe_fd = pipefd[0];
+    inst->pending_len = 0;
+    return 0;
 }
 
-static void* stream_reap_thread_main(void *arg) {
-    reap_job_t *job = (reap_job_t *)arg;
-    FILE *pipe = NULL;
-    pid_t pid = -1;
-    if (job) {
-        pipe = job->pipe;
-        pid = job->pid;
-        free(job);
+/* Read what the pipe has, up to the ring's free space. Returns false at EOF
+ * or on error. */
+static bool read_pipe(radio_instance_t *inst) {
+    uint8_t buf[4096 + 4];
+    int16_t samples[sizeof(buf) / sizeof(int16_t)];
+    size_t room = ring_free(inst) * sizeof(int16_t);
+    size_t want = sizeof(buf), have, aligned;
+    ssize_t n;
+
+    if (want > room + inst->pending_len) want = (room + inst->pending_len) & ~(size_t)3U;
+    if (want <= inst->pending_len) return true;
+
+    memcpy(buf, inst->pending_bytes, inst->pending_len);
+    n = read(inst->pipe_fd, buf + inst->pending_len, want - inst->pending_len);
+    if (n == 0) {
+        atomic_store(&inst->err, ERR_ENDED);
+        return false;
     }
-    if (pipe) fclose(pipe);
-    if (pid > 0) terminate_stream_process(pid);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EINTR) return true;
+        atomic_store(&inst->err, ERR_READ);
+        return false;
+    }
+    have = inst->pending_len + (size_t)n;
+    aligned = have & ~(size_t)3U;    /* whole stereo frames */
+    inst->pending_len = (uint8_t)(have - aligned);
+    memcpy(inst->pending_bytes, buf + aligned, inst->pending_len);
+    if (aligned) {
+        memcpy(samples, buf, aligned);
+        ring_push(inst, samples, aligned / sizeof(int16_t));
+        atomic_store(&inst->status, ST_STREAMING);
+    }
+    return true;
+}
+
+/* The newest request into worker_url, or false if none since `*seen`. */
+static bool take_request(radio_instance_t *inst, uint32_t *seen) {
+    uint32_t seq = atomic_load_explicit(&inst->req_seq, memory_order_acquire);
+    if (seq == *seen) return false;
+    for (;;) {
+        /* Whole-slot copy: a racing write can tear it, never overrun it. */
+        memcpy(inst->worker_url, inst->req_url[seq & 1], STREAM_URL_MAX);
+        inst->worker_url[STREAM_URL_MAX - 1] = '\0';
+        uint32_t again = atomic_load_explicit(&inst->req_seq, memory_order_acquire);
+        if (again == seq) break;
+        seq = again;
+    }
+    *seen = seq;
+    return true;
+}
+
+static void apply_request(radio_instance_t *inst) {
+    const char *url = inst->worker_url;
+    stop_ffmpeg(inst);
+    ring_flush(inst);
+    atomic_fetch_add(&inst->stream_gen, 1);
+    if (url[0] == '\0') {
+        atomic_store(&inst->err, ERR_NONE);
+        atomic_store(&inst->status, ST_IDLE);
+        return;
+    }
+    if (start_ffmpeg(inst, url) != 0) {
+        atomic_store(&inst->err, ERR_LAUNCH);
+        atomic_store(&inst->status, ST_ENDED);
+        rg_log(k_err_text[ERR_LAUNCH]);
+        return;
+    }
+    atomic_store(&inst->err, ERR_NONE);
+    atomic_store(&inst->status, ST_LOADING);
+    rg_log("radio stream started");
+}
+
+static void pin_off_audio_cpu(void) {
+    cpu_set_t set;
+    long n = sysconf(_SC_NPROCESSORS_ONLN), c;
+    if (n <= AUDIO_CPU) return;
+    CPU_ZERO(&set);
+    for (c = 0; c < n && c < CPU_SETSIZE; c++)
+        if (c != AUDIO_CPU) CPU_SET((int)c, &set);
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+}
+
+static void *worker_main(void *arg) {
+    radio_instance_t *inst = (radio_instance_t *)arg;
+    uint32_t seen = 0;
+
+    pin_off_audio_cpu();   /* ffmpeg inherits this mask and SCHED_OTHER */
+
+    while (!atomic_load(&inst->quit)) {
+        struct pollfd fds[2];
+        int nfds = 1, timeout = -1;
+
+        if (take_request(inst, &seen)) {
+            apply_request(inst);
+            atomic_store_explicit(&inst->applied_seq, seen, memory_order_release);
+            continue;
+        }
+
+        fds[0].fd = inst->wake_fd;
+        fds[0].events = POLLIN;
+        fds[0].revents = 0;
+        if (inst->pipe_fd >= 0) {
+            if (ring_free(inst) >= 2048) {
+                fds[1].fd = inst->pipe_fd;
+                fds[1].events = POLLIN;
+                fds[1].revents = 0;
+                nfds = 2;
+            } else {
+                timeout = 20;   /* full: the reader is paused or behind */
+            }
+        }
+
+        if (poll(fds, (nfds_t)nfds, timeout) < 0 && errno != EINTR) break;
+
+        if (fds[0].revents & POLLIN) {
+            uint64_t drain;
+            (void)!read(inst->wake_fd, &drain, sizeof(drain));
+        }
+        if (nfds == 2 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            if (!read_pipe(inst)) {
+                stop_ffmpeg(inst);
+                atomic_store(&inst->status, ST_ENDED);
+                rg_log(k_err_text[atomic_load(&inst->err)]);
+            }
+        }
+    }
+
+    stop_ffmpeg(inst);
     return NULL;
 }
 
-static void stop_stream(radio_instance_t *inst) {
-    FILE *pipe;
-    pid_t pid;
-    if (!inst || !inst->pipe) return;
-    pipe = inst->pipe;
-    pid = inst->stream_pid;
-    inst->pipe = NULL;
-    inst->pipe_fd = -1;
-    inst->stream_pid = -1;
-    schedule_stream_reap(pipe, pid);
+/* ── control (callback) ───────────────────────────────────────────── */
+
+static void request_stream(radio_instance_t *inst, const char *url) {
+    uint32_t seq = atomic_load_explicit(&inst->req_seq, memory_order_relaxed);
+    snprintf(inst->req_url[(seq + 1) & 1], STREAM_URL_MAX, "%s", url);
+    atomic_store_explicit(&inst->req_seq, seq + 1, memory_order_release);
+    wake_worker(inst);
 }
-
-/* Synchronous version for destroy — blocks until ffmpeg is dead */
-static void stop_stream_sync(radio_instance_t *inst) {
-    FILE *pipe;
-    pid_t pid;
-    if (!inst || !inst->pipe) return;
-    pipe = inst->pipe;
-    pid = inst->stream_pid;
-    inst->pipe = NULL;
-    inst->pipe_fd = -1;
-    inst->stream_pid = -1;
-    if (pipe) fclose(pipe);
-    if (pid > 0) terminate_stream_process(pid);
-}
-
-/* ── ffmpeg spawning ──────────────────────────────────────────────── */
-
-static int spawn_stream_command(radio_instance_t *inst, const char *cmd) {
-    int pipefd[2];
-    pid_t pid;
-    FILE *fp;
-
-    if (!inst || !cmd || cmd[0] == '\0') return -1;
-
-    if (pipe(pipefd) != 0) {
-        set_error(inst, "stream pipe failed");
-        return -1;
-    }
-
-    pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        set_error(inst, "stream fork failed");
-        return -1;
-    }
-
-    if (pid == 0) {
-        (void)setpgid(0, 0);
-        dup2(pipefd[1], STDOUT_FILENO);
-        close(pipefd[0]);
-        close(pipefd[1]);
-        execl("/bin/sh", "sh", "-lc", cmd, (char *)NULL);
-        _exit(127);
-    }
-
-    close(pipefd[1]);
-    fp = fdopen(pipefd[0], "r");
-    if (!fp) {
-        close(pipefd[0]);
-        terminate_stream_process(pid);
-        set_error(inst, "stream fdopen failed");
-        return -1;
-    }
-
-    inst->pipe = fp;
-    inst->pipe_fd = fileno(fp);
-    inst->stream_pid = pid;
-
-    if (inst->pipe_fd < 0) {
-        FILE *cp = inst->pipe;
-        pid_t cpid = inst->stream_pid;
-        inst->pipe = NULL;
-        inst->pipe_fd = -1;
-        inst->stream_pid = -1;
-        schedule_stream_reap(cp, cpid);
-        set_error(inst, "stream fileno failed");
-        return -1;
-    }
-
-    if (fcntl(inst->pipe_fd, F_SETFL,
-              fcntl(inst->pipe_fd, F_GETFL, 0) | O_NONBLOCK) < 0) {
-        FILE *cp = inst->pipe;
-        pid_t cpid = inst->stream_pid;
-        inst->pipe = NULL;
-        inst->pipe_fd = -1;
-        inst->stream_pid = -1;
-        schedule_stream_reap(cp, cpid);
-        set_error(inst, "stream non-blocking failed");
-        return -1;
-    }
-
-    return 0;
-}
-
-static int find_ffmpeg(const radio_instance_t *inst, char *out, size_t out_len) {
-    char path[1024];
-
-    /* 1. module_dir/bin/ffmpeg (bundled) */
-    snprintf(path, sizeof(path), "%s/bin/ffmpeg", inst->module_dir);
-    if (access(path, X_OK) == 0) {
-        snprintf(out, out_len, "%s", path);
-        return 0;
-    }
-
-    /* 2. system ffmpeg */
-    if (access("/usr/bin/ffmpeg", X_OK) == 0) {
-        snprintf(out, out_len, "/usr/bin/ffmpeg");
-        return 0;
-    }
-
-    /* 3. PATH fallback */
-    snprintf(out, out_len, "ffmpeg");
-    return 0;
-}
-
-static int start_stream(radio_instance_t *inst) {
-    char cmd[8192];
-    char ffmpeg_path[1024];
-    char clean_url[STREAM_URL_MAX];
-
-    if (!inst || inst->stream_url[0] == '\0') return -1;
-
-    if (!sanitize_url(inst->stream_url, clean_url, sizeof(clean_url))) {
-        set_error(inst, "invalid stream URL");
-        return -1;
-    }
-
-    stop_stream(inst);
-    find_ffmpeg(inst, ffmpeg_path, sizeof(ffmpeg_path));
-
-    snprintf(cmd, sizeof(cmd),
-        "exec \"%s\" -hide_banner -loglevel error "
-        "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
-        "-user_agent \"Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36\" "
-        "-i \"%s\" -vn -sn -dn "
-        "-af \"aresample=%d:async=1:min_hard_comp=0.100:first_pts=0\" "
-        "-f s16le -ac 2 -ar %d pipe:1",
-        ffmpeg_path, clean_url, MOVE_SAMPLE_RATE, MOVE_SAMPLE_RATE);
-
-    if (spawn_stream_command(inst, cmd) != 0) {
-        set_error(inst, "failed to launch ffmpeg pipeline");
-        return -1;
-    }
-
-    clear_error(inst);
-    inst->stream_eof = false;
-    inst->prime_needed_samples = (size_t)MOVE_SAMPLE_RATE; /* ~0.5s stereo */
-    rg_log("radio stream started");
-    return 0;
-}
-
-/* ── stop everything ──────────────────────────────────────────────── */
 
 static void stop_everything(radio_instance_t *inst) {
-    if (!inst) return;
     inst->stream_url[0] = '\0';
     inst->station_name[0] = '\0';
-    inst->stream_eof = false;
     inst->paused = false;
-    stop_stream(inst);
-    clear_ring(inst);
-    clear_error(inst);
+    request_stream(inst, "");
 }
 
-/* ── pump pipe ────────────────────────────────────────────────────── */
-
-static void pump_pipe(radio_instance_t *inst) {
-    uint8_t buf[4096];
-    uint8_t merged[4100];
-    int16_t samples[2048];
-
-    while (inst->pipe && !inst->stream_eof) {
-        if (ring_available(inst) + 2048 >= RING_SAMPLES)
-            break;
-
-        ssize_t n = read(inst->pipe_fd, buf, sizeof(buf));
-        if (n > 0) {
-            size_t merged_bytes = inst->pending_len;
-            size_t aligned_bytes, remainder, sample_count;
-
-            if (inst->pending_len > 0)
-                memcpy(merged, inst->pending_bytes, inst->pending_len);
-
-            memcpy(merged + merged_bytes, buf, (size_t)n);
-            merged_bytes += (size_t)n;
-
-            aligned_bytes = merged_bytes & ~((size_t)3U);
-            remainder = merged_bytes - aligned_bytes;
-            if (remainder > 0)
-                memcpy(inst->pending_bytes, merged + aligned_bytes, remainder);
-            inst->pending_len = (uint8_t)remainder;
-
-            sample_count = aligned_bytes / sizeof(int16_t);
-            if (sample_count > 0) {
-                memcpy(samples, merged, sample_count * sizeof(int16_t));
-                ring_push(inst, samples, sample_count);
-            }
-            if ((size_t)n < sizeof(buf))
-                break;
-            continue;
-        }
-        if (n == 0) {
-            inst->stream_eof = true;
-            set_error(inst, "stream ended");
-            stop_stream(inst);
-            break;
-        }
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
-            break;
-        inst->stream_eof = true;
-        set_error(inst, "stream read error");
-        stop_stream(inst);
-        break;
-    }
+static bool stream_ended(radio_instance_t *inst) {
+    return atomic_load(&inst->status) == ST_ENDED;
 }
 
 /* ── trigger/debounce helpers ─────────────────────────────────────── */
@@ -502,15 +525,38 @@ static bool allow_trigger(uint64_t *last_ms) {
 
 /* ── plugin API v2 ────────────────────────────────────────────────── */
 
+static void v2_destroy_instance(void *instance);
+
 static void* v2_create_instance(const char *module_dir, const char *json_defaults) {
     radio_instance_t *inst = calloc(1, sizeof(*inst));
+    pthread_attr_t attr;
+    struct sched_param sp = { .sched_priority = 0 };
     if (!inst) return NULL;
 
     snprintf(inst->module_dir, sizeof(inst->module_dir), "%s",
              module_dir ? module_dir : ".");
     inst->gain = 1.0f;
+    inst->pid = -1;
     inst->pipe_fd = -1;
-    inst->stream_pid = -1;
+    inst->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (inst->wake_fd < 0) {
+        free(inst);
+        return NULL;
+    }
+
+    /* Explicitly SCHED_OTHER: a thread created from the callback would
+     * otherwise inherit SCHED_FIFO 70, and so would every ffmpeg it starts. */
+    pthread_attr_init(&attr);
+    pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+    pthread_attr_setschedpolicy(&attr, SCHED_OTHER);
+    pthread_attr_setschedparam(&attr, &sp);
+    if (pthread_create(&inst->worker, &attr, worker_main, inst) != 0) {
+        pthread_attr_destroy(&attr);
+        v2_destroy_instance(inst);
+        return NULL;
+    }
+    pthread_attr_destroy(&attr);
+    inst->worker_started = true;
 
     (void)json_defaults;
     return inst;
@@ -519,10 +565,13 @@ static void* v2_create_instance(const char *module_dir, const char *json_default
 static void v2_destroy_instance(void *instance) {
     radio_instance_t *inst = (radio_instance_t *)instance;
     if (!inst) return;
-    /* Signal audio thread to stop touching this instance */
-    inst->destroying = true;
-    /* Synchronous cleanup — block until ffmpeg is fully dead */
-    stop_stream_sync(inst);
+    if (inst->worker_started) {
+        atomic_store(&inst->quit, true);
+        wake_worker(inst);
+        /* The worker kills and reaps ffmpeg on its way out. */
+        pthread_join(inst->worker, NULL);
+    }
+    if (inst->wake_fd >= 0) close(inst->wake_fd);
     free(inst);
 }
 
@@ -546,25 +595,25 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
 
     if (strcmp(key, "gain") == 0) {
         float g = (float)atof(val);
-        if (g < 0.0f) g = 0.0f;
+        if (!isfinite(g) || g < 0.0f) g = 0.0f;
         if (g > 2.0f) g = 2.0f;
         inst->gain = g;
         return;
     }
 
     if (strcmp(key, "stream_url") == 0) {
-        if (val[0] == '\0') {
+        char clean[STREAM_URL_MAX];
+        if (val[0] == '\0' || !sanitize_url(val, clean, sizeof(clean))) {
             stop_everything(inst);
             return;
         }
-        snprintf(inst->stream_url, sizeof(inst->stream_url), "%s", val);
-        clear_ring(inst);
-        clear_error(inst);
-        inst->stream_eof = false;
+        snprintf(inst->stream_url, sizeof(inst->stream_url), "%s", clean);
         inst->paused = false;
-        if (start_stream(inst) != 0) {
-            inst->stream_eof = true;
-        }
+        /* Loading until the worker says otherwise, so a status read before
+         * the worker wakes does not report the previous stream. */
+        atomic_store(&inst->status, ST_LOADING);
+        atomic_store(&inst->err, ERR_NONE);
+        request_stream(inst, clean);
         return;
     }
 
@@ -574,7 +623,7 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
     }
 
     if (strcmp(key, "play_pause_toggle") == 0) {
-        if (inst->stream_url[0] != '\0' && !inst->stream_eof)
+        if (inst->stream_url[0] != '\0' && !stream_ended(inst))
             inst->paused = !inst->paused;
         return;
     }
@@ -582,7 +631,7 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
     if (strcmp(key, "play_pause_step") == 0) {
         if (parse_trigger_value(val, &inst->play_pause_step) &&
             allow_trigger(&inst->last_play_pause_ms) &&
-            inst->stream_url[0] != '\0' && !inst->stream_eof)
+            inst->stream_url[0] != '\0' && !stream_ended(inst))
             inst->paused = !inst->paused;
         return;
     }
@@ -640,11 +689,12 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
         return snprintf(buf, (size_t)buf_len, "%s", inst ? inst->station_name : "");
 
     if (strcmp(key, "stream_status") == 0) {
-        if (!inst) return snprintf(buf, (size_t)buf_len, "stopped");
-        if (inst->stream_url[0] == '\0') return snprintf(buf, (size_t)buf_len, "stopped");
+        int st;
+        if (!inst || inst->stream_url[0] == '\0') return snprintf(buf, (size_t)buf_len, "stopped");
         if (inst->paused) return snprintf(buf, (size_t)buf_len, "paused");
-        if (!inst->pipe && !inst->stream_eof) return snprintf(buf, (size_t)buf_len, "loading");
-        if (inst->stream_eof) return snprintf(buf, (size_t)buf_len, "eof");
+        st = atomic_load(&inst->status);
+        if (st == ST_ENDED) return snprintf(buf, (size_t)buf_len, "eof");
+        if (st != ST_STREAMING) return snprintf(buf, (size_t)buf_len, "loading");
         if (inst->prime_needed_samples > 0 &&
             ring_available(inst) < inst->prime_needed_samples)
             return snprintf(buf, (size_t)buf_len, "buffering");
@@ -656,13 +706,17 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
 
 static int v2_get_error(void *instance, char *buf, int buf_len) {
     radio_instance_t *inst = (radio_instance_t *)instance;
-    if (!inst || !inst->error_msg[0]) return 0;
-    return snprintf(buf, (size_t)buf_len, "%s", inst->error_msg);
+    int e;
+    if (!inst || !buf || buf_len <= 0) return 0;
+    e = atomic_load(&inst->err);
+    if (e <= ERR_NONE || e >= ERR_COUNT) return 0;
+    return snprintf(buf, (size_t)buf_len, "%s", k_err_text[e]);
 }
 
 static void v2_render_block(void *instance, int16_t *out_interleaved_lr, int frames) {
     radio_instance_t *inst = (radio_instance_t *)instance;
     size_t needed, got, i;
+    uint64_t gen;
 
     if (!out_interleaved_lr || frames <= 0) return;
 
@@ -670,37 +724,27 @@ static void v2_render_block(void *instance, int16_t *out_interleaved_lr, int fra
     memset(out_interleaved_lr, 0, needed * sizeof(int16_t));
 
     if (!inst) return;
-    if (inst->destroying) return;
     if (inst->stream_url[0] == '\0') return;
-    if (inst->stream_eof) return;
     if (inst->paused) return;
-
-    if (!inst->pipe) {
-        /* no pipe yet, try starting stream */
-        if (start_stream(inst) != 0) {
-            inst->stream_eof = true;
-        }
+    /* A station change the worker has not acted on yet: what is in the ring
+     * is the old station's. */
+    if (atomic_load_explicit(&inst->applied_seq, memory_order_acquire) !=
+        atomic_load_explicit(&inst->req_seq, memory_order_relaxed))
         return;
+
+    /* A new stream: hold output until ~0.5 s is buffered. */
+    gen = atomic_load_explicit(&inst->stream_gen, memory_order_acquire);
+    if (gen != inst->primed_gen) {
+        inst->primed_gen = gen;
+        inst->prime_needed_samples = (size_t)MOVE_SAMPLE_RATE; /* ~0.5s stereo */
     }
-
-    pump_pipe(inst);
-
     if (inst->prime_needed_samples > 0) {
-        if (ring_available(inst) < inst->prime_needed_samples && !inst->stream_eof)
+        if (ring_available(inst) < inst->prime_needed_samples && !stream_ended(inst))
             return;
         inst->prime_needed_samples = 0;
     }
 
     got = ring_pop(inst, out_interleaved_lr, needed);
-
-    if (inst->dropped_samples >= inst->dropped_log_next) {
-        char log_msg[128];
-        snprintf(log_msg, sizeof(log_msg),
-                 "ring overflow dropped_samples=%llu",
-                 (unsigned long long)inst->dropped_samples);
-        rg_log(log_msg);
-        inst->dropped_log_next += (uint64_t)MOVE_SAMPLE_RATE * 2ULL;
-    }
 
     if (inst->gain != 1.0f) {
         for (i = 0; i < got; i++) {
@@ -727,6 +771,6 @@ static plugin_api_v2_t g_plugin_api_v2 = {
 
 plugin_api_v2_t* move_plugin_init_v2(const host_api_v1_t *host) {
     g_host = host;
-    rg_log("radiogarden plugin v2 initialized");
+    if (g_host && g_host->log) g_host->log("[rg] radiogarden plugin v2 initialized");
     return &g_plugin_api_v2;
 }
