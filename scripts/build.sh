@@ -54,17 +54,19 @@ cat src/browser.js > dist/radiogarden/browser.js
 cat build/module/dsp.so > dist/radiogarden/dsp.so
 chmod +x dist/radiogarden/dsp.so
 
-# Bundle ffmpeg (required — run ./scripts/build-deps.sh first)
+# Bundle ffmpeg (required — run ./scripts/build-deps.sh first). The GPL
+# licence travels with it; a package without one is refused, not warned about.
 if [ -f "$REPO_ROOT/build/deps/bin/ffmpeg" ]; then
   echo "Bundling ffmpeg..."
+  if [ ! -f "$REPO_ROOT/build/deps/FFMPEG_LICENSE.txt" ]; then
+    echo "ERROR: build/deps/FFMPEG_LICENSE.txt missing; rerun ./scripts/build-deps.sh" >&2
+    exit 1
+  fi
   mkdir -p dist/radiogarden/bin
   cp "$REPO_ROOT/build/deps/bin/ffmpeg" dist/radiogarden/bin/ffmpeg
   chmod +x dist/radiogarden/bin/ffmpeg
-  # Include FFmpeg GPL license for compliance
-  FFMPEG_LICENSE="$REPO_ROOT/build/deps/work/ffmpeg-extract/ffmpeg-master-latest-linuxarm64-gpl/LICENSE.txt"
-  if [ -f "$FFMPEG_LICENSE" ]; then
-    cp "$FFMPEG_LICENSE" dist/radiogarden/FFMPEG_LICENSE.txt
-  fi
+  cp "$REPO_ROOT/build/deps/FFMPEG_LICENSE.txt" dist/radiogarden/FFMPEG_LICENSE.txt
+  cp "$REPO_ROOT/build/deps/FFMPEG_VERSION.txt" dist/radiogarden/FFMPEG_VERSION.txt
 else
   echo "WARNING: build/deps/bin/ffmpeg not found."
   echo "         Run ./scripts/build-deps.sh first to download ffmpeg."
