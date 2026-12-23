@@ -34,6 +34,14 @@ static int count_tasks(void) {
     return n;
 }
 
+/* A joined thread can stay listed in /proc for a moment after pthread_join
+ * returns, so give the count time to settle. */
+static int tasks_reach(int want) {
+    int i;
+    for (i = 0; i < 200 && count_tasks() != want; i++) sleep_ms(5);
+    return count_tasks() == want;
+}
+
 static char *read_log(void) {
     char path[512];
     static char buf[65536];
@@ -106,11 +114,12 @@ int main(int argc, char **argv) {
     /* Baseline after one round trip, so threads a sanitizer starts lazily
      * are already counted. */
     api->destroy_instance(api->create_instance(g_dir, NULL));
+    sleep_ms(200);
     tasks0 = count_tasks();
 
     inst = api->create_instance(g_dir, NULL);
     assert(inst);
-    assert(count_tasks() == tasks0 + 1);
+    assert(tasks_reach(tasks0 + 1));
     status(inst, st);
     assert(strcmp(st, "stopped") == 0);
 
@@ -209,7 +218,7 @@ int main(int argc, char **argv) {
         assert(now_ms() - t0 < 1000);
     }
     assert(gone(p0));
-    assert(count_tasks() == tasks0);
+    assert(tasks_reach(tasks0));
     puts("PASS: destroy reaps ffmpeg and joins the worker");
 
     /* Many quick switches: one ffmpeg at the end, the last one asked for. */
@@ -229,7 +238,7 @@ int main(int argc, char **argv) {
         }
     }
     api->destroy_instance(inst);
-    assert(count_tasks() == tasks0);
+    assert(tasks_reach(tasks0));
     puts("PASS: a burst of station changes leaves exactly one ffmpeg");
     return 0;
 }
